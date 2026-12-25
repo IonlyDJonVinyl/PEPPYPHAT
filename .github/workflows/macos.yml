@@ -1,0 +1,90 @@
+# Builds from the PRIVATE repo IonlyDJonVinyl/peppy-plugins-source. Only finished plug-ins leave this workflow.
+# Read AGENTS.md before changing anything here. Never add push or pull_request triggers.
+name: macOS build
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit in the private source repo to build"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - folder: peppyphat
+            target: CamelPhatClone
+            product: PEPPYPHAT
+            package: PEPPYPHAT
+            test: CamelTest
+    defaults:
+      run:
+        working-directory: ${{ matrix.folder }}
+    steps:
+      - name: Get private source
+        uses: actions/checkout@v4
+        with:
+          repository: IonlyDJonVinyl/peppy-plugins-source
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - name: No source lines in public compiler messages
+        shell: bash
+        run: if [ "$RUNNER_OS" = macOS ]; then echo "CXXFLAGS=-fno-caret-diagnostics" >> "$GITHUB_ENV"; echo "CFLAGS=-fno-caret-diagnostics" >> "$GITHUB_ENV"; fi
+      - name: JUCE
+        run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git "$RUNNER_TEMP/JUCE"
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13 "-DPEPPY_JUCE=$RUNNER_TEMP/JUCE"
+      - name: Build
+        run: cmake --build build --target ${{ matrix.target }}_VST3 ${{ matrix.target }}_Standalone ${{ matrix.test }} --parallel 3
+      - name: Ad-hoc sign
+        run: |
+          R=build/${{ matrix.target }}_artefacts/Release
+          for b in "$R/VST3/${{ matrix.product }}.vst3" "$R/Standalone/${{ matrix.product }}.app"; do
+            lipo -info "$b/Contents/MacOS/${{ matrix.product }}"
+            codesign --force --deep --sign - "$b"
+            codesign --verify --deep --strict "$b"
+          done
+      - name: Test the EQ in a VST3 host
+        if: matrix.test == 'Peq2HostTest'
+        run: |
+          for rate in 44100 48000 96000; do
+            build/Peq2HostTest_artefacts/Release/Peq2HostTest "$PWD/build/Peq2Clone_artefacts/Release/VST3/PEPPY Parametric EQ 2.vst3" $rate
+          done
+      - name: Test the overdrive controls
+        if: matrix.test == 'FboShot'
+        run: |
+          X=build/FboShot_artefacts/Release/FboShot
+          $X --test
+          $X "$RUNNER_TEMP/mac.png" scale=2 preamp=0.6 x100=1
+          cp "$RUNNER_TEMP/mac.png" mac.png
+      - name: Test PEPPYPHAT
+        if: matrix.test == 'CamelTest'
+        run: |
+          X=build/CamelTest_artefacts/Release/CamelTest
+          $X selftest
+          $X shot "$PWD/mac.png" 2
+          $X uitest
+      - name: Package
+        run: |
+          version=$(sed -n 's/^project(${{ matrix.target }} VERSION \([0-9.]*\)).*/\1/p' CMakeLists.txt)
+          mkdir package
+          cp -R "build/${{ matrix.target }}_artefacts/Release/VST3/${{ matrix.product }}.vst3" package/
+          cp -R "build/${{ matrix.target }}_artefacts/Release/Standalone/${{ matrix.product }}.app" package/
+          if [ -f Resources/Fonts/OpenSans-LICENSE.txt ]; then cp Resources/Fonts/OpenSans-LICENSE.txt package/; fi
+          zip="${{ matrix.package }}-v$version-macOS-Universal.zip"
+          ditto -c -k --sequesterRsrc package "$zip"
+          shasum -a 256 "$zip" | tee "$zip.sha256"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.package }}-macOS
+          path: |
+            ${{ matrix.folder }}/${{ matrix.package }}-v*
+            ${{ matrix.folder }}/mac.png
